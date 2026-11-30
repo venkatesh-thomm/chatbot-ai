@@ -15,7 +15,7 @@ spec:
       activeDeadlineSeconds: 240
       template:
         spec:
-          serviceAccountName: enterprise-rag-api
+          serviceAccountName: devops-monitor
           restartPolicy: Never
           containers:
             - name: health-monitor

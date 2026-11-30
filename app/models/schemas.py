@@ -54,10 +54,9 @@ class AgentRequest(BaseModel):
         "plan",
         "list_instances",
         "get_instance_cpu",
-        "stop_instance",
         "list_pods",
         "check_health",
-    ] = "plan"
+    ] = "check_health"
     environment: str = Field(default="development", min_length=1, max_length=64)
     region: str | None = Field(default=None, min_length=1, max_length=32)
     target_instance_id: str | None = Field(
@@ -67,7 +66,7 @@ class AgentRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_action_arguments(self):
-        if self.action in {"get_instance_cpu", "stop_instance"}:
+        if self.action == "get_instance_cpu":
             if not self.target_instance_id:
                 raise ValueError(
                     f"target_instance_id is required for {self.action}."
@@ -85,3 +84,14 @@ class AgentExecutionResult(BaseModel):
     summary: str
     tool_calls: list[dict] = Field(default_factory=list)
     output: dict = Field(default_factory=dict)
+
+
+class RemediationProposalRequest(BaseModel):
+    incident: str = Field(min_length=1, max_length=4000)
+    environment: str = Field(default="development", min_length=1, max_length=64)
+    action: Literal["restart_deployment"] = "restart_deployment"
+    deployment_name: str = Field(
+        min_length=1,
+        max_length=63,
+        pattern=r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$",
+    )

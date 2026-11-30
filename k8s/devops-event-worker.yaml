@@ -1,0 +1,58 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: devops-event-worker
+  namespace: default
+  labels:
+    app: devops-event-worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: devops-event-worker
+  template:
+    metadata:
+      labels:
+        app: devops-event-worker
+    spec:
+      serviceAccountName: devops-event-worker
+      containers:
+        - name: alarm-investigator
+          image: REPLACE_WITH_ECR_IMAGE_URI
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "app.monitoring.event_worker"]
+          env:
+            - name: ENVIRONMENT
+              value: "development"
+            - name: AWS_REGION
+              value: "us-east-1"
+            - name: DEVOPS_ALLOWED_ENVIRONMENT
+              value: "development"
+            - name: DEVOPS_TARGET_TAG_KEY
+              value: "Environment"
+            - name: DEVOPS_TARGET_TAG_VALUE
+              value: "dev"
+            - name: DEVOPS_KUBERNETES_NAMESPACE
+              value: "default"
+            - name: DEVOPS_EVENT_QUEUE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: devops-agent-config
+                  key: event-queue-url
+            - name: DEVOPS_EVENT_DEDUP_TABLE
+              valueFrom:
+                configMapKeyRef:
+                  name: devops-agent-config
+                  key: event-dedup-table
+            - name: DEVOPS_ALERTS_SNS_TOPIC_ARN
+              valueFrom:
+                configMapKeyRef:
+                  name: devops-agent-config
+                  key: alerts-sns-topic-arn
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi

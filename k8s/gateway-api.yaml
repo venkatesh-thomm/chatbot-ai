@@ -29,6 +29,9 @@ metadata:
   namespace: default
 spec:
   scheme: internet-facing
+  tags:
+    Environment: dev
+    Project: enterprise-rag
   defaultTargetGroupConfiguration:
     name: enterprise-rag-targets
   # Add wafV2.webACL after provisioning, using:

@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: devops-agent-config
+  namespace: default
+data:
+  approval-table-name: "REPLACE_WITH_TERRAFORM_APPROVAL_TABLE_NAME"
+  event-queue-url: "REPLACE_WITH_TERRAFORM_EVENT_QUEUE_URL"
+  event-dedup-table: "REPLACE_WITH_TERRAFORM_EVENT_DEDUP_TABLE_NAME"
+  alerts-sns-topic-arn: "REPLACE_WITH_TERRAFORM_SNS_TOPIC_ARN"

@@ -65,8 +65,11 @@ class DevOpsAgent:
 
     def _alb(self) -> ALBTool:
         if self.alb_tool is None:
+            tag_key, tag_value = self._target_tag()
             self.alb_tool = ALBTool(
-                region=self.region
+                region=self.region,
+                tag_key=tag_key,
+                tag_value=tag_value,
             )
 
         return self.alb_tool
@@ -458,7 +461,7 @@ class DevOpsAgent:
                 "error": type(exc).__name__,
             }
 
-    def _check_health_parallel(self) -> dict:
+    def _check_health_parallel(self, incident: str) -> dict:
         # EC2, Kubernetes, and ALB discovery are independent.
         with ThreadPoolExecutor(
             max_workers=3,
@@ -507,8 +510,17 @@ class DevOpsAgent:
         )
 
         diagnosis = self.analyzer.analyze_runtime_health(
+            incident=incident,
             instances=instances,
             pods=pods,
+            kubernetes_services=kubernetes_result.get("services", []),
+            kubernetes_endpoints=kubernetes_result.get("endpoints", []),
+            kubernetes_deployments=kubernetes_result.get("deployments", []),
+            kubernetes_network_policies=kubernetes_result.get(
+                "network_policies",
+                [],
+            ),
+            pod_log_findings=kubernetes_result.get("pod_log_findings", []),
             cloudwatch_metrics=cloudwatch_result.get(
                 "instance_metrics",
                 [],
@@ -531,6 +543,10 @@ class DevOpsAgent:
             diagnosis["evidence_gaps"].append(
                 "No EC2 instances matched the configured target tag."
             )
+        elif ec2_result["status"] != "completed":
+            diagnosis["evidence_gaps"].append(
+                "EC2 inventory could not be collected."
+            )
 
         if (
             kubernetes_result["status"] == "completed"
@@ -539,6 +555,13 @@ class DevOpsAgent:
             diagnosis["evidence_gaps"].append(
                 "No Kubernetes Pods were found in the configured namespace."
             )
+        elif kubernetes_result["status"] != "completed":
+            diagnosis["evidence_gaps"].append(
+                "Kubernetes pod and warning-event evidence could not be collected."
+            )
+        diagnosis["evidence_gaps"].extend(
+            kubernetes_result.get("evidence_gaps", [])
+        )
 
         if cloudwatch_result["status"] in {"failed", "partial"}:
             diagnosis["evidence_gaps"].append(
@@ -557,6 +580,11 @@ class DevOpsAgent:
 
         diagnosis["evidence_gaps"] = list(
             dict.fromkeys(diagnosis["evidence_gaps"])
+        )
+        diagnosis["incident_report"] = self.analyzer.build_incident_report(
+            incident=incident,
+            observations=diagnosis["observations"],
+            evidence_gaps=diagnosis["evidence_gaps"],
         )
 
         if (
@@ -606,7 +634,7 @@ class DevOpsAgent:
         if execution_status == "partial":
             summary = (
                 "Investigation partially completed. "
-                + diagnosis["conclusion"]
+                + diagnosis["incident_report"]["assessment"]
             )
 
         elif execution_status == "failed":
@@ -616,7 +644,7 @@ class DevOpsAgent:
             )
 
         else:
-            summary = diagnosis["conclusion"]
+            summary = diagnosis["incident_report"]["assessment"]
 
         return {
             "status": execution_status,
@@ -662,6 +690,7 @@ class DevOpsAgent:
                 "cloudwatch_alb": cloudwatch_alb_result,
                 "cloudwatch_alarms": cloudwatch_alarms_result,
                 "diagnosis": diagnosis,
+                "incident_report": diagnosis["incident_report"],
             },
         }
 
@@ -669,7 +698,7 @@ class DevOpsAgent:
         self,
         prompt: str,
         environment: str = "development",
-        action: str = "plan",
+        action: str = "check_health",
         target_instance_id: str | None = None,
         request_region: str | None = None,
     ) -> dict:
@@ -688,6 +717,7 @@ class DevOpsAgent:
             )
 
             result["diagnosis"] = self.analyzer.analyze_runtime_health(
+                incident=prompt,
                 instances=result["instances"],
             )
 
@@ -740,6 +770,7 @@ class DevOpsAgent:
             result = self._kubernetes().list_pods()
 
             result["diagnosis"] = self.analyzer.analyze_runtime_health(
+                incident=prompt,
                 pods=result["pods"],
             )
 
@@ -760,57 +791,11 @@ class DevOpsAgent:
             }
 
         if action == "check_health":
-            return self._check_health_parallel()
-
-        if action == "stop_instance":
-            return self._stop_instance(target_instance_id)
+            return self._check_health_parallel(prompt)
 
         raise AgentPolicyError(
             "The requested action is not allowlisted."
         )
-
-    def _stop_instance(
-        self,
-        instance_id: str | None,
-    ) -> dict:
-
-        if not instance_id:
-            raise ValueError(
-                "target_instance_id is required."
-            )
-
-        if "stop_instance" not in self.settings.allowed_ec2_actions:
-            raise AgentPolicyError(
-                "EC2 stop is disabled; add stop_instance to "
-                "DEVOPS_ALLOWED_EC2_ACTIONS to enable it."
-            )
-
-        instance = self._get_scoped_instance(instance_id)
-
-        if instance["state"] != "running":
-            raise AgentPolicyError(
-                "Only running EC2 instances can be stopped by this agent."
-            )
-
-        result = self._ec2().stop_instance(instance_id)
-
-        return {
-            "status": "completed",
-            "intent": "stop_instance",
-            "summary": (
-                f"Submitted a stop request for EC2 instance {instance_id}."
-            ),
-            "tool_calls": [
-                {
-                    "tool": "ec2",
-                    "action": "stop_instance",
-                    "args": {
-                        "instance_id": instance_id
-                    },
-                }
-            ],
-            "output": result,
-        }
 
     def _target_tag(self) -> tuple[str, str]:
         tag_key = self.settings.devops_target_tag_key

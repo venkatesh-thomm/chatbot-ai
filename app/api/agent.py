@@ -58,8 +58,8 @@ def run_agent(
             detail="DevOps planner is not configured.",
         ) from exc
     except Exception as exc:
-        logger.exception("DevOps agent planning failed")
+        logger.exception("DevOps agent investigation failed")
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="DevOps planning failed. Check the service logs.",
+            detail="DevOps investigation failed. Check the service logs.",
         ) from exc
