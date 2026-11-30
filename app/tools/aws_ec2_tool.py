@@ -109,24 +109,3 @@ class EC2Tool:
             return None
         except ClientError as exc:
             raise RuntimeError(f"EC2 describe_instance failed: {exc}") from exc
-
-    def stop_instance(self, instance_id: str):
-        try:
-            self.client.stop_instances(InstanceIds=[instance_id])
-            return {"status": "stopping", "instance_id": instance_id}
-        except ClientError as exc:
-            raise RuntimeError(f"EC2 stop failed: {exc}") from exc
-
-    def start_instance(self, instance_id: str):
-        try:
-            self.client.start_instances(InstanceIds=[instance_id])
-            return {"status": "starting", "instance_id": instance_id}
-        except ClientError as exc:
-            raise RuntimeError(f"EC2 start failed: {exc}") from exc
-
-    def reboot_instance(self, instance_id: str):
-        try:
-            self.client.reboot_instances(InstanceIds=[instance_id])
-            return {"status": "rebooting", "instance_id": instance_id}
-        except ClientError as exc:
-            raise RuntimeError(f"EC2 reboot failed: {exc}") from exc

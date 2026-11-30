@@ -1,5 +1,271 @@
 
+import re
+
+
 class DevOpsAnalyzer:
+
+    @staticmethod
+    def _incident_type(incident: str | None) -> str:
+        text = (incident or "").casefold()
+
+        if any(
+            term in text
+            for term in (
+                "not accessible",
+                "inaccessible",
+                "unavailable",
+                "unreachable",
+                "not reachable",
+                "cannot access",
+                "can't access",
+                "connection refused",
+                "outage",
+                "5xx",
+                "failing",
+                "failure",
+                "crash",
+            )
+        ) or re.search(r"\bdown\b", text):
+            return "availability"
+
+        if any(
+            term in text
+            for term in ("slow", "latency", "response time", "delay", "timeout")
+        ):
+            return "latency"
+
+        if any(
+            term in text
+            for term in ("cpu", "memory", "resource", "performance", "saturation")
+        ):
+            return "performance"
+
+        return "general"
+
+    def build_incident_report(
+        self,
+        *,
+        incident: str,
+        observations: list[str],
+        evidence_gaps: list[str],
+    ) -> dict:
+        incident_type = self._incident_type(incident)
+        evidence_by_system = {
+            "load_balancer": [
+                item
+                for item in observations
+                if any(
+                    marker in item
+                    for marker in (
+                        "Application Load Balancer",
+                        "ALB target",
+                        "Target group",
+                        "ALB ",
+                    )
+                )
+            ],
+            "kubernetes": [
+                item
+                for item in observations
+                if any(
+                    marker in item
+                    for marker in (
+                        "Pod ",
+                        "Container ",
+                        "Kubernetes warning",
+                        "Service ",
+                        "Deployment ",
+                        "Endpoint ",
+                    )
+                )
+            ],
+            "ec2": [
+                item for item in observations if "EC2 " in item
+            ],
+            "cloudwatch": [
+                item
+                for item in observations
+                if "CloudWatch alarm" in item
+            ],
+        }
+
+        cause_guidance = {
+            "load_balancer": (
+                "Traffic may be failing at the load-balancer listener, "
+                "routing, or target-health layer.",
+                [
+                    "Review ALB listener rules and forwarding actions.",
+                    "Inspect target health reasons, health-check path and port, "
+                    "and target security-group reachability.",
+                ],
+            ),
+            "kubernetes": (
+                "The workload may not be ready to serve requests or may be "
+                "restarting.",
+                [
+                    "Review pod readiness, restart reasons, and warning events.",
+                    "Check Deployment replicas, Service selectors and ready "
+                    "Endpoints, probe configuration, and resource limits.",
+                    "Review the bounded recent log evidence for the affected Pods.",
+                ],
+            ),
+            "ec2": (
+                "EC2 instance state or host health may be affecting the "
+                "application path.",
+                [
+                    "Review EC2 state reasons, instance and system status "
+                    "checks, and scheduled events.",
+                    "Compare CloudWatch status-check and CPU metrics with the "
+                    "incident time.",
+                ],
+            ),
+            "cloudwatch": (
+                "A CloudWatch alarm indicates a monitored condition that may "
+                "be related to the incident.",
+                [
+                    "Inspect the alarm's metric, dimensions, threshold, and "
+                    "datapoints for the incident time.",
+                ],
+            ),
+        }
+        relevance_guidance = {
+            "load_balancer": {
+                "availability": (
+                    "The ALB listener and target path carries inbound "
+                    "application traffic."
+                ),
+                "latency": (
+                    "ALB and target-group signals can expose request and "
+                    "backend latency."
+                ),
+                "performance": (
+                    "ALB target metrics can reveal backend saturation or "
+                    "response-time degradation."
+                ),
+                "general": (
+                    "The ALB is part of the application request path."
+                ),
+            },
+            "kubernetes": {
+                "availability": (
+                    "Pod readiness and restart signals indicate whether "
+                    "Kubernetes workloads can serve requests."
+                ),
+                "latency": (
+                    "Pod readiness, restarts, and warning events can indicate "
+                    "workload instability affecting response time."
+                ),
+                "performance": (
+                    "Pod restart and readiness signals can indicate workload "
+                    "or resource pressure."
+                ),
+                "general": (
+                    "Kubernetes workload signals can affect application "
+                    "availability and behavior."
+                ),
+            },
+            "ec2": {
+                "availability": (
+                    "EC2 state and status checks indicate whether monitored "
+                    "compute resources are healthy."
+                ),
+                "latency": (
+                    "EC2 CPU and status metrics can indicate compute pressure "
+                    "or host health issues."
+                ),
+                "performance": (
+                    "EC2 CPU and status metrics provide evidence of compute "
+                    "pressure or host health issues."
+                ),
+                "general": (
+                    "EC2 state, status checks, and metrics describe monitored "
+                    "compute health."
+                ),
+            },
+            "cloudwatch": {
+                "availability": (
+                    "The alarm is scoped to a discovered resource; confirm its "
+                    "metric and time window against the incident."
+                ),
+                "latency": (
+                    "The alarm provides a monitored signal that may align with "
+                    "the reported response-time issue."
+                ),
+                "performance": (
+                    "The alarm provides a monitored signal that may align with "
+                    "the reported performance issue."
+                ),
+                "general": (
+                    "The alarm identifies a monitored condition on a scoped "
+                    "resource."
+                ),
+            },
+        }
+
+        probable_causes = []
+        recommended_actions = []
+        for system, evidence in evidence_by_system.items():
+            if not evidence:
+                continue
+
+            cause, actions = cause_guidance[system]
+            probable_causes.append(
+                {
+                    "system": system,
+                    "cause": cause,
+                    "why_relevant": relevance_guidance[system][incident_type],
+                    "supporting_evidence": evidence,
+                    "recommended_actions": actions,
+                }
+            )
+            recommended_actions.extend(actions)
+
+        if not probable_causes:
+            if evidence_gaps:
+                recommended_actions.append(
+                    "Resolve the listed evidence gaps and rerun the "
+                    "investigation before concluding that infrastructure is healthy."
+                )
+
+            if incident_type == "availability":
+                recommended_actions.append(
+                    "Verify client DNS resolution and network reachability to "
+                    "the ALB; DNS, VPC routing, and application logs are outside "
+                    "this Phase 1 investigation."
+                )
+            else:
+                recommended_actions.append(
+                    "Compare the incident time and affected request path with "
+                    "application logs and service-level evidence not collected "
+                    "in Phase 1."
+                )
+
+        if probable_causes:
+            recommended_actions.append(
+                "Compare each supporting signal with the reported incident "
+                "time before attributing cause."
+            )
+            assessment = (
+                f"Collected evidence contains {len(probable_causes)} "
+                "system signal group(s) that may explain the reported issue. "
+                "These are investigation leads, "
+                "not a confirmed root cause."
+            )
+        else:
+            assessment = (
+                "The collected Phase 1 evidence does not establish a likely "
+                "root cause for the reported incident."
+            )
+
+        return {
+            "reported_issue": incident,
+            "incident_type": incident_type,
+            "assessment": assessment,
+            "probable_causes": probable_causes,
+            "evidence_gaps": evidence_gaps,
+            "recommended_actions": list(dict.fromkeys(recommended_actions)),
+            "root_cause_confirmed": False,
+        }
 
     @staticmethod
     def _extract_metric_values(
@@ -120,8 +386,14 @@ class DevOpsAnalyzer:
     def analyze_runtime_health(
         self,
         *,
+        incident: str | None = None,
         instances: list[dict] | None = None,
         pods: list[dict] | None = None,
+        kubernetes_services: list[dict] | None = None,
+        kubernetes_endpoints: list[dict] | None = None,
+        kubernetes_deployments: list[dict] | None = None,
+        kubernetes_network_policies: list[dict] | None = None,
+        pod_log_findings: list[dict] | None = None,
         cloudwatch_metrics: list[dict] | None = None,
         alb_health: dict | None = None,
         cloudwatch_alb_metrics: list[dict] | None = None,
@@ -254,6 +526,68 @@ class DevOpsAnalyzer:
                         f"{event.get('message') or 'message unavailable'}."
                     )
 
+        endpoint_by_service = {
+            endpoint.get("service_name"): endpoint
+            for endpoint in kubernetes_endpoints or []
+        }
+        for service in kubernetes_services or []:
+            service_name = service.get("name", "unknown")
+            endpoint = endpoint_by_service.get(service_name)
+            if (
+                service.get("selector")
+                and endpoint
+                and endpoint.get("ready_address_count", 0) == 0
+            ):
+                observations.append(
+                    f"Service {service_name} has no ready Endpoint addresses."
+                )
+                possible_causes.append(
+                    f"Service {service_name} has no ready backend endpoints; "
+                    "its selector or matching Pod readiness may be preventing "
+                    "traffic from reaching the workload."
+                )
+
+        for deployment in kubernetes_deployments or []:
+            desired = deployment.get("desired_replicas", 0)
+            available = deployment.get("available_replicas", 0)
+            if available < desired:
+                deployment_name = deployment.get("name", "unknown")
+                observations.append(
+                    f"Deployment {deployment_name} has "
+                    f"{available}/{desired} available replicas."
+                )
+                possible_causes.append(
+                    f"Deployment {deployment_name} has fewer available "
+                    "replicas than desired."
+                )
+
+        for finding in pod_log_findings or []:
+            pod_name = finding.get("pod_name", "unknown")
+            namespace = finding.get("namespace", "unknown")
+            sample = finding.get("sample_line", "")
+            observations.append(
+                f"Pod log evidence for {namespace}/{pod_name}: {sample}"
+            )
+            possible_causes.append(
+                f"Recent error-like log output was found for Pod "
+                f"{namespace}/{pod_name}."
+            )
+
+        if kubernetes_network_policies:
+            for policy in kubernetes_network_policies:
+                observations.append(
+                    f"Kubernetes NetworkPolicy {policy.get('name', 'unknown')} "
+                    f"selects Pods with labels "
+                    f"{policy.get('pod_selector', {})}; "
+                    f"ingress rules={len(policy.get('ingress_rules', []))}, "
+                    f"egress rules={len(policy.get('egress_rules', []))}."
+                )
+            evidence_gaps.append(
+                f"{len(kubernetes_network_policies)} NetworkPolicy resource(s) "
+                "were found, but policy rules have not been evaluated against "
+                "the application traffic path."
+            )
+
         # CloudWatch EC2 metrics
         for item in cloudwatch_metrics or []:
             instance_id = item.get("instance_id", "unknown")
@@ -380,10 +714,33 @@ class DevOpsAnalyzer:
                         )
 
                     if not load_balancer.get("listeners"):
-                        evidence_gaps.append(
+                        observations.append(
                             f"Application Load Balancer {lb_name} "
                             "has no listeners."
                         )
+                        possible_causes.append(
+                            f"Application Load Balancer {lb_name} has no "
+                            "listeners to accept or route requests."
+                        )
+
+                    for listener in load_balancer.get("listeners", []):
+                        listener_id = (
+                            f"{listener.get('protocol', 'unknown')} "
+                            f"port {listener.get('port', 'unknown')}"
+                        )
+                        for action in listener.get("default_actions", []):
+                            if (
+                                action.get("type") == "forward"
+                                and not action.get("target_groups")
+                            ):
+                                observations.append(
+                                    f"ALB listener {listener_id} has a "
+                                    "forward action with no target groups."
+                                )
+                                possible_causes.append(
+                                    f"ALB listener {listener_id} has no "
+                                    "target group configured for forwarding."
+                                )
 
                     target_groups = load_balancer.get(
                         "target_groups",
@@ -391,9 +748,13 @@ class DevOpsAnalyzer:
                     )
 
                     if not target_groups:
-                        evidence_gaps.append(
+                        observations.append(
                             f"Application Load Balancer {lb_name} "
                             "has no associated target groups."
+                        )
+                        possible_causes.append(
+                            f"Application Load Balancer {lb_name} has no "
+                            "associated target groups for backend traffic."
                         )
 
                     for target_group in target_groups:
@@ -407,9 +768,13 @@ class DevOpsAnalyzer:
                         targets = target_group.get("targets", [])
 
                         if not targets:
-                            evidence_gaps.append(
+                            observations.append(
                                 f"Target group {target_group_name} "
                                 "has no registered targets."
+                            )
+                            possible_causes.append(
+                                f"Target group {target_group_name} has no "
+                                "registered targets to receive requests."
                             )
 
                         for target in targets:
@@ -641,6 +1006,12 @@ class DevOpsAnalyzer:
                 "in the inspected resources at check time."
             )
 
+        incident_report = self.build_incident_report(
+            incident=incident or "",
+            observations=observations,
+            evidence_gaps=evidence_gaps,
+        )
+
         return {
             "status": status,
             "conclusion": conclusion,
@@ -648,6 +1019,7 @@ class DevOpsAnalyzer:
             "observations": observations,
             "possible_causes": possible_causes,
             "evidence_gaps": evidence_gaps,
+            "incident_report": incident_report,
         }
 
     # Retained for existing findings analysis.

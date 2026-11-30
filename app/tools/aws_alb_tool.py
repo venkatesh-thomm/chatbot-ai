@@ -3,12 +3,51 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 
 class ALBTool:
-    def __init__(self, region: str | None = None):
+    def __init__(
+        self,
+        region: str | None = None,
+        *,
+        tag_key: str,
+        tag_value: str,
+        elbv2=None,
+    ):
+        if not tag_key or not tag_value:
+            raise ValueError("An ALB scope tag key and value are required.")
+
         self.region = region
-        self.elbv2 = boto3.client(
-            "elbv2",
-            region_name=region,
+        self.tag_key = tag_key
+        self.tag_value = tag_value
+        self.elbv2 = (
+            elbv2
+            if elbv2 is not None
+            else boto3.client("elbv2", region_name=region)
         )
+
+    def _filter_by_scope_tag(self, load_balancers: list[dict]) -> list[dict]:
+        scoped_arns = set()
+        arns = [
+            item["LoadBalancerArn"]
+            for item in load_balancers
+            if item.get("LoadBalancerArn")
+        ]
+
+        for offset in range(0, len(arns), 20):
+            response = self.elbv2.describe_tags(
+                LoadBalancerArns=arns[offset : offset + 20],
+            )
+            for description in response.get("TagDescriptions", []):
+                if any(
+                    tag.get("Key") == self.tag_key
+                    and tag.get("Value") == self.tag_value
+                    for tag in description.get("Tags", [])
+                ):
+                    scoped_arns.add(description.get("ResourceArn"))
+
+        return [
+            item
+            for item in load_balancers
+            if item.get("LoadBalancerArn") in scoped_arns
+        ]
 
     def _paginate(
         self,
@@ -50,6 +89,7 @@ class ALBTool:
                 "describe_load_balancers",
                 "LoadBalancers",
             )
+            load_balancers = self._filter_by_scope_tag(load_balancers)
 
             return {
                 "load_balancers": load_balancers,
@@ -58,24 +98,6 @@ class ALBTool:
         except (ClientError, BotoCoreError) as exc:
             raise RuntimeError(
                 f"ALB describe_load_balancers failed: {exc}"
-            ) from exc
-
-    def get_targets(self, target_group_arn: str) -> dict:
-        try:
-            response = self.elbv2.describe_target_health(
-                TargetGroupArn=target_group_arn,
-            )
-
-            return {
-                "targets": response.get(
-                    "TargetHealthDescriptions",
-                    [],
-                )
-            }
-
-        except (ClientError, BotoCoreError) as exc:
-            raise RuntimeError(
-                f"ALB target health retrieval failed: {exc}"
             ) from exc
 
     @staticmethod
@@ -195,6 +217,9 @@ class ALBTool:
                 for item in all_load_balancers
                 if item.get("Type") == "application"
             ]
+            application_load_balancers = self._filter_by_scope_tag(
+                application_load_balancers
+            )
 
             results = []
 

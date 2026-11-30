@@ -3,10 +3,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.agents.graph import DevOpsAgent
+from app.agents.graph import AgentPolicyError, DevOpsAgent
 from app.agents.analyzer import DevOpsAnalyzer
 from app.agents.planner import DevOpsPlanner
 from app.config import Settings
+from app.models.schemas import AgentRequest
 from app.tools.kubernetes_tool import KubernetesTool
 
 
@@ -57,6 +58,7 @@ def test_agent_returns_plan_without_executing_tools():
     result = DevOpsAgent(region="us-east-1", planner=FakePlanner()).run(
         "Investigate CPU",
         environment="development",
+        action="plan",
     )
 
     assert result["status"] == "planned"
@@ -64,90 +66,29 @@ def test_agent_returns_plan_without_executing_tools():
     assert result["output"]["execution_mode"] == "plan_only"
 
 
-def test_agent_stops_only_running_instance_with_configured_tag():
-    class FakeEC2Tool:
-        def __init__(self):
-            self.stop_calls = []
+def test_agent_request_defaults_to_read_only_health_investigation():
+    request = AgentRequest(prompt="The application is not accessible.")
 
-        def get_instance(self, instance_id):
-            return {
-                "instance_id": instance_id,
-                "state": "running",
-                "tags": {"Environment": "development"},
-            }
-
-        def stop_instance(self, instance_id):
-            self.stop_calls.append(instance_id)
-            return {"status": "stopping", "instance_id": instance_id}
-
-    ec2 = FakeEC2Tool()
-    settings = Settings(
-        aws_region="us-east-1",
-        devops_allowed_environment="development",
-        devops_allowed_ec2_actions="stop_instance",
-        devops_target_tag_key="Environment",
-        devops_target_tag_value="development",
-    )
-    agent = DevOpsAgent(
-        settings=settings,
-        ec2_tool=ec2,
-    )
-
-    result = agent.run(
-        "Stop the development instance",
-        environment="development",
-        action="stop_instance",
-        target_instance_id="i-0123456789abcdef0",
-    )
-
-    assert result["status"] == "completed"
-    assert ec2.stop_calls == ["i-0123456789abcdef0"]
+    assert request.action == "check_health"
 
 
-def test_agent_does_not_stop_instance_outside_configured_tag():
-    class FakeEC2Tool:
-        def get_instance(self, instance_id):
-            return {
-                "instance_id": instance_id,
-                "state": "running",
-                "tags": {"Environment": "production"},
-            }
-
-        def stop_instance(self, instance_id):
-            pytest.fail("The agent must not stop an out-of-scope instance.")
-
-    settings = Settings(
-        aws_region="us-east-1",
-        devops_allowed_environment="development",
-        devops_allowed_ec2_actions="stop_instance",
-        devops_target_tag_key="Environment",
-        devops_target_tag_value="development",
-    )
-    agent = DevOpsAgent(settings=settings, ec2_tool=FakeEC2Tool())
-
-    with pytest.raises(PermissionError, match="target tag"):
-        agent.run(
-            "Stop this instance",
-            environment="development",
+def test_agent_request_rejects_mutating_action():
+    with pytest.raises(ValueError):
+        AgentRequest(
+            prompt="Stop the instance",
             action="stop_instance",
             target_instance_id="i-0123456789abcdef0",
         )
 
 
-def test_agent_blocks_mutation_without_explicit_action_allowlist():
-    class FakeEC2Tool:
-        def get_instance(self, instance_id):
-            pytest.fail("The target should not be queried when mutation is disabled.")
-
+def test_agent_rejects_mutating_action_even_when_called_directly():
     settings = Settings(
         aws_region="us-east-1",
         devops_allowed_environment="development",
-        devops_target_tag_key="Environment",
-        devops_target_tag_value="development",
     )
-    agent = DevOpsAgent(settings=settings, ec2_tool=FakeEC2Tool())
+    agent = DevOpsAgent(settings=settings)
 
-    with pytest.raises(PermissionError, match="disabled"):
+    with pytest.raises(AgentPolicyError, match="not allowlisted"):
         agent.run(
             "Stop this instance",
             environment="development",
@@ -324,6 +265,84 @@ def test_health_analyzer_does_not_claim_healthy_without_ec2_status_checks():
     assert diagnosis["evidence_gaps"]
 
 
+def test_health_analyzer_correlates_availability_incident_with_alb_evidence():
+    incident = (
+        "The application is not accessible, even though the Kubernetes "
+        "Pods are Running."
+    )
+    diagnosis = DevOpsAnalyzer().analyze_runtime_health(
+        incident=incident,
+        pods=[
+            {
+                "name": "api-123",
+                "namespace": "default",
+                "phase": "Running",
+                "ready": True,
+                "restart_count": 0,
+                "containers": [],
+                "warning_events": [],
+            }
+        ],
+        alb_health={
+            "status": "completed",
+            "load_balancers": [
+                {
+                    "name": "api-alb",
+                    "state": "active",
+                    "listeners": [],
+                    "target_groups": [
+                        {
+                            "target_group_name": "api-targets",
+                            "targets": [
+                                {
+                                    "target_id": "10.0.1.10",
+                                    "port": 8000,
+                                    "state": "unhealthy",
+                                    "reason": "Target.Timeout",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+
+    report = diagnosis["incident_report"]
+    assert report["reported_issue"] == incident
+    assert report["incident_type"] == "availability"
+    assert report["root_cause_confirmed"] is False
+    assert any(
+        finding["system"] == "load_balancer"
+        and any("unhealthy" in item for item in finding["supporting_evidence"])
+        for finding in report["probable_causes"]
+    )
+    assert any("target health" in item for item in report["recommended_actions"])
+
+
+def test_health_analyzer_does_not_invent_cause_without_evidence():
+    incident = "The application is not accessible."
+    diagnosis = DevOpsAnalyzer().analyze_runtime_health(
+        incident=incident,
+        pods=[
+            {
+                "name": "api-123",
+                "namespace": "default",
+                "phase": "Running",
+                "ready": True,
+                "restart_count": 0,
+                "containers": [],
+                "warning_events": [],
+            }
+        ],
+    )
+
+    report = diagnosis["incident_report"]
+    assert report["probable_causes"] == []
+    assert report["root_cause_confirmed"] is False
+    assert any("DNS" in item for item in report["recommended_actions"])
+
+
 def test_combined_health_check_reports_ec2_and_kubernetes_findings():
     class FakeEC2Tool:
         def list_instances(self, **kwargs):
@@ -374,5 +393,9 @@ def test_combined_health_check_reports_ec2_and_kubernetes_findings():
     )
 
     assert result["output"]["diagnosis"]["status"] == "issues_detected"
+    assert (
+        result["output"]["incident_report"]["reported_issue"]
+        == "Check whether EC2 instances or Kubernetes pods are down"
+    )
     assert result["output"]["ec2"]["instances"][0]["state"] == "stopped"
     assert result["output"]["kubernetes"]["pods"][0]["phase"] == "Pending"

@@ -1,4 +1,4 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, status
 from app.config import get_settings
 
 router = APIRouter(tags=["health"])
@@ -12,13 +12,45 @@ def liveness():
 @router.get("/health/ready")
 def readiness():
     settings = get_settings()
+
+    def is_configured(value: str | None) -> bool:
+        return bool(value) and not value.startswith("REPLACE_WITH_")
+
+    required_configuration = {
+        "devops_agent_api_key": is_configured(settings.devops_agent_api_key),
+        "devops_approver_api_key": is_configured(settings.devops_approver_api_key),
+        "approval_table": is_configured(settings.devops_approval_table_name),
+        "ec2_scope_tag": is_configured(
+            settings.devops_target_tag_key
+        )
+        and is_configured(
+            settings.devops_target_tag_value
+        ),
+        "kubernetes_namespace": is_configured(
+            settings.devops_kubernetes_namespace
+        ),
+        "aws_region": is_configured(settings.aws_region),
+    }
+    ready = all(required_configuration.values())
+    if not ready:
+        missing_configuration = [
+            name
+            for name, configured in required_configuration.items()
+            if not configured
+        ]
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "status": "not_ready",
+                "environment": settings.environment,
+                "aws_region": settings.aws_region,
+                "missing_configuration": missing_configuration,
+            },
+        )
+
     return {
-        "status": "not_ready_for_rag",  # changes after AWS adapters are configured
+        "status": "ready",
         "environment": settings.environment,
         "aws_region": settings.aws_region,
-        "dependencies_configured": {
-            "s3": bool(settings.s3_documents_bucket),
-            "opensearch": bool(settings.opensearch_endpoint),
-            "bedrock_llm": bool(settings.bedrock_llm_model_id),
-        },
+        "investigation_configuration": required_configuration,
     }

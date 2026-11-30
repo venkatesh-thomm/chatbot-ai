@@ -5,7 +5,13 @@ metadata:
   namespace: default
 rules:
   - apiGroups: [""]
-    resources: ["pods", "events"]
+    resources: ["pods", "pods/log", "events", "services", "endpoints"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets"]
+    verbs: ["get", "list", "patch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
     verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -21,3 +27,36 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: devops-agent-pod-reader
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: devops-event-worker-reader
+  namespace: default
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "events", "services", "endpoints"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets"]
+    verbs: ["get", "list"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: devops-event-worker-reader
+  namespace: default
+subjects:
+  - kind: ServiceAccount
+    name: devops-event-worker
+    namespace: default
+  - kind: ServiceAccount
+    name: devops-monitor
+    namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: devops-event-worker-reader
