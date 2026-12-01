@@ -20,11 +20,22 @@ logger = logging.getLogger(__name__)
 APPROVAL_TTL_SECONDS = 900
 
 
-def _require_key(supplied: str | None, expected: str | None, role: str) -> None:
+def _require_key(
+    supplied: str | None,
+    expected: str | None,
+    role: str,
+    *,
+    distinct_from: str | None = None,
+) -> None:
     if not expected:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"{role} approval workflow is not configured.",
+        )
+    if distinct_from and hmac.compare_digest(expected, distinct_from):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The approver API key must differ from the agent API key.",
         )
     if not supplied or not hmac.compare_digest(supplied, expected):
         raise HTTPException(
@@ -159,6 +170,7 @@ def approve_remediation(
         x_approver_api_key,
         settings.devops_approver_api_key,
         "approver",
+        distinct_from=settings.devops_agent_api_key,
     )
     table = _approval_table(settings)
     approval = _load_approval(table, approval_id)
@@ -220,6 +232,7 @@ def execute_approved_remediation(
         x_approver_api_key,
         settings.devops_approver_api_key,
         "approver",
+        distinct_from=settings.devops_agent_api_key,
     )
     table = _approval_table(settings)
     approval = _load_approval(table, approval_id)
@@ -266,6 +279,31 @@ def execute_approved_remediation(
             name=approval["deployment_name"],
             namespace=approval["namespace"],
         )
+    except Exception as exc:
+        logger.exception("Approved Deployment restart failed")
+        try:
+            table.update_item(
+                Key={"approval_id": approval_id},
+                UpdateExpression="SET #status = :failed, failure_type = :failure",
+                ConditionExpression="#status = :executing",
+                ExpressionAttributeNames={"#status": "status"},
+                ExpressionAttributeValues={
+                    ":failed": "execution_failed",
+                    ":executing": "executing",
+                    ":failure": type(exc).__name__,
+                },
+            )
+        except Exception:
+            logger.exception("Could not persist remediation failure state")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                "Approved remediation failed; inspect the audit record and "
+                "cluster state before retrying."
+            ),
+        ) from exc
+
+    try:
         table.update_item(
             Key={"approval_id": approval_id},
             UpdateExpression=(
@@ -282,24 +320,17 @@ def execute_approved_remediation(
             },
         )
     except Exception as exc:
-        logger.exception("Approved Deployment restart failed")
-        try:
-            table.update_item(
-                Key={"approval_id": approval_id},
-                UpdateExpression="SET #status = :failed, failure_type = :failure",
-                ConditionExpression="#status = :executing",
-                ExpressionAttributeNames={"#status": "status"},
-                ExpressionAttributeValues={
-                    ":failed": "execution_failed",
-                    ":executing": "executing",
-                    ":failure": type(exc).__name__,
-                },
-            )
-        except ClientError:
-            logger.exception("Could not persist remediation failure state")
+        logger.exception(
+            "Restart request may have succeeded but execution audit state "
+            "could not be persisted"
+        )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Approved remediation failed; inspect the audit record and cluster state.",
+            detail=(
+                "The Deployment restart may have been submitted, but its "
+                "audit state could not be saved. Check cluster state and the "
+                "approval record before taking further action."
+            ),
         ) from exc
 
     return {

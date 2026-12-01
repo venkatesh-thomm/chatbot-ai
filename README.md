@@ -15,7 +15,7 @@ configured development environment.
 |---|---|---|
 | 1. On-demand investigation | Implemented | Validate against the target AWS account and EKS cluster. |
 | 2. Deeper evidence | Implemented baseline | NetworkPolicy rules are collected, not simulated against a traffic path. Log excerpts are bounded and redaction is best-effort. |
-| 3. Approved remediation | Implemented for `restart_deployment` | Rollout completion is not checked automatically. Approval identity currently uses a shared key. |
+| 3. Approved remediation | Implemented for `restart_deployment` | Agent and approver keys must be different. The approver key is shared, and rollout completion is not checked automatically. |
 | 4. Automated triggers | Implemented wiring | Terraform, manifests, alarms, and notifications still need deployment and live verification. |
 
 The repository code and manifests have not yet been verified end-to-end against
@@ -118,7 +118,8 @@ minutes. Approval and execution use conditional state transitions so an
 approval cannot be consumed twice. Creating a proposal does not change
 Kubernetes.
 
-The agent API key and approver API key must be different. The approver key is a
+The agent API key and approver API key must be different; readiness fails and
+approval/execution requests are rejected if they match. The approver key is a
 shared credential, and `X-Approver-Id` is only an audit label—not verified
 identity. Before production use, place these endpoints behind your
 organization's authenticated identity provider or API gateway.
@@ -165,45 +166,172 @@ Two read-only triggers are included:
 Neither trigger performs remediation. Any remediation still requires the
 separate approval workflow.
 
-## Deploy to the development cluster
+## Step-by-step development deployment
 
-The Terraform configuration creates the approval and event-deduplication
-DynamoDB tables, alarm SQS queue and DLQ, EventBridge rule, SNS topic, and
-separate IAM roles for the API and event worker. Apply it using your configured
-AWS credentials and Terraform variables:
+These deployment steps use Windows PowerShell, AWS CLI, Terraform, Docker, and
+`kubectl`. Run them only against the intended development AWS account and EKS
+cluster. The Terraform root config manages more than the agent (including
+networking, EKS, ECR, and OpenSearch); review the plan and expected AWS costs
+before applying it.
+
+### 1. Check tools, AWS account, and Terraform variables
+
+Install and configure AWS CLI, Terraform, Docker, and `kubectl`. Confirm the
+AWS identity before creating resources:
 
 ```powershell
-terraform -chdir=infrastructure/terraform apply
-terraform -chdir=infrastructure/terraform output -raw devops_alerts_sns_topic_arn
-terraform -chdir=infrastructure/terraform output -raw devops_monitor_state_table_name
-terraform -chdir=infrastructure/terraform output -raw devops_agent_approval_table_name
-terraform -chdir=infrastructure/terraform output -raw devops_alarm_event_queue_url
-terraform -chdir=infrastructure/terraform output -raw devops_alarm_event_dedup_table_name
-terraform -chdir=infrastructure/terraform output -raw devops_event_worker_irsa_role_arn
+aws sts get-caller-identity
+terraform version
+kubectl version --client
+docker version
 ```
 
-Before applying Kubernetes manifests:
+In `infrastructure/terraform/terraform.tfvars`, verify the AWS region,
+development environment, EKS cluster name, existing S3 bucket, and IAM user
+settings. Set `eks_public_access_cidrs` to your current public IPv4 address
+with `/32`; do not use `0.0.0.0/0`. The sample file is
+`infrastructure/terraform/terraform.tfvars.example`.
 
-1. Put the Terraform output values into `k8s/devops-agent-config.yaml`.
-2. Set the event-worker IAM role ARN in `k8s/service-account.yaml`. Confirm the
-   API and monitor ServiceAccount IAM role ARN is correct for the cluster.
-3. Set real image URIs in `k8s/deployment.yaml`,
-   `k8s/devops-event-worker.yaml`, and
-   `k8s/devops-health-monitor-cronjob.yaml`.
-4. Replace remaining `REPLACE_WITH_...` values, including the EC2 tag and SNS
-   topic/table values in the CronJob.
-5. Create the Kubernetes Secret with separate `api-key` and
-   `approver-api-key` entries:
+Initialize and validate the Terraform configuration:
 
-   ```powershell
-   kubectl create secret generic devops-agent-auth `
-     --from-literal=api-key="$env:DEVOPS_AGENT_API_KEY" `
-     --from-literal=approver-api-key="$env:DEVOPS_APPROVER_API_KEY" `
-     --namespace default `
-     --dry-run=client -o yaml | kubectl apply -f -
-   ```
+```powershell
+terraform -chdir=infrastructure/terraform init
+terraform -chdir=infrastructure/terraform fmt -check
+terraform -chdir=infrastructure/terraform validate
+```
 
-Apply the resources:
+### 2. Create or update the AWS/EKS infrastructure
+
+If this Terraform state does not yet contain a reachable EKS cluster, first
+create the EKS node group and its dependencies. This is a staged bootstrap
+because the Terraform Helm/Kubernetes providers need a working cluster:
+
+```powershell
+terraform -chdir=infrastructure/terraform plan -target=aws_eks_node_group.main
+```
+
+Review the plan, especially resource replacement and cost, then apply the same
+target:
+
+```powershell
+terraform -chdir=infrastructure/terraform apply -target=aws_eks_node_group.main
+```
+
+If the EKS cluster already exists and is reachable, skip this targeted
+bootstrap. Configure `kubectl` for the cluster managed by this Terraform state:
+
+```powershell
+$Region = "us-east-1" # Change this if terraform.tfvars uses another region.
+$ClusterName = terraform -chdir=infrastructure/terraform output -raw eks_cluster_name
+aws eks update-kubeconfig --region $Region --name $ClusterName
+kubectl get nodes
+```
+
+Now create/update the rest of the Terraform resources. The plan may include
+the SNS topic, DynamoDB tables, EventBridge rule, SQS queues, IAM policies,
+ECR, OpenSearch, and other existing project infrastructure. Review it before
+applying:
+
+```powershell
+terraform -chdir=infrastructure/terraform plan
+terraform -chdir=infrastructure/terraform apply
+```
+
+Do not continue until Terraform completes successfully and `kubectl get nodes`
+shows ready development worker nodes.
+
+### 3. Read the required Terraform outputs
+
+Save these values for the manifest configuration in the next step:
+
+```powershell
+$Region = "us-east-1" # Keep this consistent with terraform.tfvars.
+$EcrRepositoryUrl = terraform -chdir=infrastructure/terraform output -raw ecr_repository_url
+$ApiRoleArn = terraform -chdir=infrastructure/terraform output -raw app_irsa_role_arn
+$EventWorkerRoleArn = terraform -chdir=infrastructure/terraform output -raw devops_event_worker_irsa_role_arn
+$ApprovalTable = terraform -chdir=infrastructure/terraform output -raw devops_agent_approval_table_name
+$MonitorTable = terraform -chdir=infrastructure/terraform output -raw devops_monitor_state_table_name
+$EventQueueUrl = terraform -chdir=infrastructure/terraform output -raw devops_alarm_event_queue_url
+$EventDedupTable = terraform -chdir=infrastructure/terraform output -raw devops_alarm_event_dedup_table_name
+$AlertsTopicArn = terraform -chdir=infrastructure/terraform output -raw devops_alerts_sns_topic_arn
+$OpenSearchEndpoint = terraform -chdir=infrastructure/terraform output -raw opensearch_collection_endpoint
+```
+
+### 4. Build and push the application image
+
+The API, CronJob, and event worker all use the same container image. ECR tags
+are immutable in this Terraform setup, so use a new tag for each build:
+
+```powershell
+$ImageTag = "dev-" + (Get-Date -Format "yyyyMMdd-HHmmss")
+$EcrRegistry = ($EcrRepositoryUrl -split "/")[0]
+$ImageUri = "${EcrRepositoryUrl}:${ImageTag}"
+
+aws ecr get-login-password --region $Region |
+  docker login --username AWS --password-stdin $EcrRegistry
+docker build -t $ImageUri .
+docker push $ImageUri
+```
+
+Wait for the push to finish before deploying. Record `$ImageUri`; it is used by
+the API, monitor CronJob, and event worker.
+
+### 5. Generate separate API and approver keys
+
+Generate two different secrets and keep them private:
+
+```powershell
+$env:DEVOPS_AGENT_API_KEY = python -c "import secrets; print(secrets.token_urlsafe(32))"
+$env:DEVOPS_APPROVER_API_KEY = python -c "import secrets; print(secrets.token_urlsafe(32))"
+if ($env:DEVOPS_AGENT_API_KEY -eq $env:DEVOPS_APPROVER_API_KEY) {
+  throw "Agent and approver keys must differ."
+}
+```
+
+The application also rejects equal keys and `/health/ready` remains unhealthy
+if they match. `X-Approver-Id` is not authenticated identity; it is only
+recorded as an audit label.
+
+### 6. Fill in the Kubernetes manifests
+
+Edit the following files with the Terraform outputs, image URI, and your
+development tag values. Replace every `REPLACE_WITH_...` value:
+
+| File | Values to set |
+|---|---|
+| `k8s/devops-agent-config.yaml` | Approval table, event queue URL, event-dedup table, and SNS topic ARN from Step 3. |
+| `k8s/service-account.yaml` | Set the API and monitor role annotations to `$ApiRoleArn`; set the event-worker role annotation to `$EventWorkerRoleArn`. |
+| `k8s/deployment.yaml` | Set the API image to `$ImageUri`; set `OPENSEARCH_ENDPOINT` to `$OpenSearchEndpoint`. |
+| `k8s/devops-event-worker.yaml` | Set the worker image to `$ImageUri`, AWS region, and development EC2 tag key/value. |
+| `k8s/devops-health-monitor-cronjob.yaml` | Set the CronJob image to `$ImageUri`, AWS region, development EC2 tag key/value, `$AlertsTopicArn`, and `$MonitorTable`. |
+
+These manifests use the `default` namespace. If you change it, update the
+namespace in each manifest, the RBAC bindings, Terraform OIDC trust subjects,
+and application settings consistently.
+
+Check that no placeholders remain:
+
+```powershell
+Select-String -Path k8s\devops-agent-config.yaml,k8s\service-account.yaml,k8s\deployment.yaml,k8s\devops-event-worker.yaml,k8s\devops-health-monitor-cronjob.yaml -Pattern "REPLACE_WITH_"
+```
+
+No matches should be returned. The existing API/monitor role ARNs must also be
+checked in `k8s/service-account.yaml`—they may refer to another account.
+
+### 7. Create the Kubernetes Secret and apply resources
+
+Create the Secret without writing the secret values into YAML or source
+control:
+
+```powershell
+kubectl create secret generic devops-agent-auth `
+  --from-literal=api-key="$env:DEVOPS_AGENT_API_KEY" `
+  --from-literal=approver-api-key="$env:DEVOPS_APPROVER_API_KEY" `
+  --namespace default `
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+
+Apply the RBAC, ServiceAccounts, ConfigMap, workloads, and CronJob:
 
 ```powershell
 kubectl apply -f k8s/devops-agent-rbac.yaml
@@ -217,15 +345,56 @@ kubectl rollout status deployment/devops-event-worker -n default
 kubectl get cronjob,jobs,pods -n default
 ```
 
-Subscribe to the SNS topic and confirm the subscription to receive alerts.
-Check worker and CronJob logs after deployment. Confirm that failed messages
-reach the SQS DLQ and establish an operational process to inspect and redrive
-them.
+The API Service is `ClusterIP`, so it is reachable inside the cluster only.
+For local verification, use a separate PowerShell window:
 
-The API and monitor share the API IAM role; the event worker has a separate
-IRSA role. Kubernetes RBAC grants the API permission to patch Deployments for
-the approved restart path, while the monitor and event worker have read-only
-Kubernetes access.
+```powershell
+kubectl port-forward service/enterprise-rag-api 8000:80 -n default
+```
+
+In another window, check readiness and submit a read-only investigation:
+
+```powershell
+curl.exe http://127.0.0.1:8000/health/ready
+curl.exe -X POST http://127.0.0.1:8000/api/agent/run `
+  -H "Content-Type: application/json" `
+  -H "X-API-Key: $env:DEVOPS_AGENT_API_KEY" `
+  -d '{ "prompt": "Check development AWS and Kubernetes health", "environment": "development", "region": "us-east-1" }'
+```
+
+`/health/ready` checks configuration, not AWS/Kubernetes connectivity. Check
+pod logs and the investigation response for permission or evidence gaps.
+
+### 8. Verify scheduled and alarm-triggered runs
+
+Subscribe to `$AlertsTopicArn` and confirm the subscription. Inspect the
+CronJob and its logs:
+
+```powershell
+kubectl get cronjob,jobs -n default
+$JobName = "replace-with-the-job-name-shown-above"
+kubectl logs "job/$JobName" -n default
+kubectl logs deployment/devops-event-worker -n default
+```
+
+Trigger or wait for a **development-scoped** CloudWatch alarm to enter `ALARM`,
+then verify the worker investigation and SNS report. Inspect the SQS dead-letter
+queue for delivery or processing failures and define who will investigate and
+redrive messages. Do not use a production alarm as a deployment test.
+
+### 9. Exercise the approved restart only in development
+
+After confirming the target Deployment is safe to restart, follow the
+human-approved restart workflow above. Then check rollout completion manually:
+
+```powershell
+$DeploymentName = "my-api"
+kubectl rollout status "deployment/$DeploymentName" -n default
+```
+
+The API and monitor use the API IAM role. The event worker has a separate IRSA
+role. Kubernetes RBAC gives only the API permission to patch Deployments; the
+monitor and event worker are read-only.
 
 ## API reference
 
