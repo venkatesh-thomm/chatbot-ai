@@ -1,3 +1,5 @@
+import hmac
+
 from fastapi import APIRouter, HTTPException, status
 from app.config import get_settings
 
@@ -16,9 +18,16 @@ def readiness():
     def is_configured(value: str | None) -> bool:
         return bool(value) and not value.startswith("REPLACE_WITH_")
 
+    agent_key = settings.devops_agent_api_key
+    approver_key = settings.devops_approver_api_key
     required_configuration = {
-        "devops_agent_api_key": is_configured(settings.devops_agent_api_key),
-        "devops_approver_api_key": is_configured(settings.devops_approver_api_key),
+        "devops_agent_api_key": is_configured(agent_key),
+        "devops_approver_api_key": is_configured(approver_key),
+        "approval_keys_are_distinct": bool(
+            is_configured(agent_key)
+            and is_configured(approver_key)
+            and not hmac.compare_digest(agent_key, approver_key)
+        ),
         "approval_table": is_configured(settings.devops_approval_table_name),
         "ec2_scope_tag": is_configured(
             settings.devops_target_tag_key
